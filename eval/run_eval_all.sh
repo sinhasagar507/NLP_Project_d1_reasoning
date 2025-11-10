@@ -4,18 +4,18 @@ set -euo pipefail
 # ── Resolve paths ───────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-EVAL_SCRIPT="${REPO_ROOT}/eval/eval_sft_task2.py"
+EVAL_SCRIPT="${REPO_ROOT}/eval/eval_sft_task2_copy.py"
 OUTROOT="${REPO_ROOT}/eval/results/eval_sweep_4datasets"
 
 # ====== USER SETTINGS ======
 BASE_MODEL="GSAI-ML/LLaDA-8B-Instruct"
 SFT_CKPT="${REPO_ROOT}/eval/sft_checkpoints/llada_mix_temp07/checkpoint-942"  # PUT REAL STEP!
 
-DATASETS=("gsm8k" "logiqa" "gpqa_diamond")
+DATASETS=("logiqa")
 STEPS=(16 32 64 256)
 
 GENLEN=256
-BATCH=4
+BATCH=1
 BLOCKLEN=32
 TEMP=0.0
 CFG=0.0
@@ -24,6 +24,9 @@ NPROC=1
 # Behavior knobs
 MAX_RETRIES="${MAX_RETRIES:-2}"  # retry failed jobs this many times
 FORCE="${FORCE:-0}"              # set FORCE=1 to ignore DONE markers and re-run
+# Optional hard override for resume index (per run): export START_INDEX=520
+START_INDEX="${START_INDEX:-}"
+
 # ====== END USER SETTINGS ======
 
 if [[ ! -f "${EVAL_SCRIPT}" ]]; then
@@ -33,19 +36,14 @@ fi
 
 # ---- helpers ---------------------------------------------------------------
 BAR_WIDTH=40
-# only SFT variant runs now
-TOTAL=$(( ${#DATASETS[@]} * ${#STEPS[@]} ))
+TOTAL=$(( ${#DATASETS[@]} * ${#STEPS[@]} ))  # only SFT variant runs now
 
 draw_bar () {
   local done=$1 total=$2 width=$3
   local perc=0
-  if (( total > 0 )); then
-    perc=$(( 100 * done / total ))
-  fi
+  if (( total > 0 )); then perc=$(( 100 * done / total )); fi
   local filled=0
-  if (( total > 0 )); then
-    filled=$(( width * done / total ))
-  fi
+  if (( total > 0 )); then filled=$(( width * done / total )); fi
   local empty=$(( width - filled ))
   printf "\r["
   printf "%0.s#" $(seq 1 $filled)
@@ -55,15 +53,43 @@ draw_bar () {
 
 is_done () {
   local outdir="$1"
-  if [[ -f "${outdir}/DONE" ]]; then
-    return 0
-  fi
+  # If final bundle exists or DONE file exists, treat as done.
+  if [[ -f "${outdir}/DONE" ]]; then return 0; fi
   shopt -s nullglob
   local files=("${outdir}"/*_generations.json)
-  if (( ${#files[@]} > 0 )) && [[ -s "${files[0]}" ]]; then
-    return 0
-  fi
+  if (( ${#files[@]} > 0 )) && [[ -s "${files[0]}" ]]; then return 0; fi
   return 1
+}
+
+# Count non-empty lines quickly (for JSONL resume hint)
+jsonl_lines () {
+  local path="$1"
+  if [[ -f "$path" ]]; then
+    # count non-empty lines; tolerate trailing empty line
+    awk 'NF{c++} END{print c+0}' "$path" 2>/dev/null || wc -l < "$path"
+  else
+    echo 0
+  fi
+}
+
+# pick a free rendezvous port to avoid EADDRINUSE with torchrun
+pick_master_port () {
+  local try_port
+  for try_port in $(shuf -i 20000-40000 -n 12); do
+    if command -v ss >/dev/null 2>&1; then
+      if ! ss -ltn | grep -q ":${try_port} "; then
+        export MASTER_ADDR=127.0.0.1
+        export MASTER_PORT="${try_port}"
+        return 0
+      fi
+    else
+      export MASTER_ADDR=127.0.0.1
+      export MASTER_PORT="${try_port}"
+      return 0
+    fi
+  done
+  : "${MASTER_ADDR:=127.0.0.1}"
+  : "${MASTER_PORT:=29500}"
 }
 
 run_one () {
@@ -81,6 +107,24 @@ run_one () {
     ckpt_arg=(--checkpoint_path "${SFT_CKPT}")
   fi
 
+  # JSONL streaming path used by the eval script
+  local jsonl_path="${outdir}/generations.rank0.jsonl"
+
+  # Build resume args:
+  # - If START_INDEX is provided, it wins.
+  # - Else, if JSONL exists, pass its current line count as a hint.
+  local resume_args=(--resume_state "${outdir}/state.json")
+  if [[ -n "${START_INDEX}" ]]; then
+    resume_args+=(--start_index "${START_INDEX}")
+    echo "[resume] Hard override: --start_index=${START_INDEX}"
+  else
+    local jl; jl=$(jsonl_lines "${jsonl_path}")
+    if [[ "${jl}" -gt 0 ]]; then
+      resume_args+=(--start_index "${jl}")
+      echo "[resume] Detected ${jl} already-streamed lines in $(basename "${jsonl_path}"); nudging --start_index=${jl}"
+    fi
+  fi
+
   echo
   echo "[run] ${variant} | ${dataset} | steps=${steps} | gen_len=${GENLEN}"
   echo "      logs → ${outdir}/run.log"
@@ -88,7 +132,8 @@ run_one () {
   local attempt=0
   while (( attempt <= MAX_RETRIES )); do
     set +e
-    # line-buffer so tqdm shows live; pass --resume_state for within-job resume
+    pick_master_port
+    # line-buffer torchrun output so you see tqdm live; append logs (no overwrite)
     stdbuf -oL -eL torchrun --nproc_per_node="${NPROC}" "${EVAL_SCRIPT}" \
       --model_path "${BASE_MODEL}" \
       "${ckpt_arg[@]}" \
@@ -100,7 +145,7 @@ run_one () {
       --temperature "${TEMP}" \
       --cfg_scale "${CFG}" \
       --output_dir "${outdir}" \
-      --resume_state "${outdir}/state.json" |& tee "${outdir}/run.log"
+      "${resume_args[@]}" |& tee -a "${outdir}/run.log"
     code=$?
     set -e
 

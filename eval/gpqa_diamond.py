@@ -25,6 +25,7 @@ import re
 from typing import List, Optional, Set, Tuple
 
 from datasets import load_dataset
+import torch
 
 # reuse your prompt & parsing utilities
 GPQA_SYSTEM_PROMPT = """You are a careful scientific reasoner.
